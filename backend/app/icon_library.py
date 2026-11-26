@@ -182,6 +182,8 @@ SERVICES = [
     ("Adobe Creative Cloud", "adobe.com", ["software", "cloud"]),
     ("Notion", "notion.so", "software"),
     ("Termius", "termius.com", ["software", "vps"]),
+    ("Surfshark", "surfshark.com", ["software", "membership"]),
+    ("NordVPN", "nordvpn.com", ["software", "membership"]),
     ("1Password", "1password.com", "software"),
     ("Bitwarden", "bitwarden.com", "software"),
     ("JetBrains", "jetbrains.com", "software"),
@@ -405,6 +407,35 @@ def manifest(db) -> list[dict]:
     return [_row_to_manifest(r) for r in rows]
 
 
+_ASCII_WORD = set("abcdefghijklmnopqrstuvwxyz0123456789")
+
+# 知名简称 → 内置服务名：简称不是服务名的词边界子串（OVHcloud 的 ovh 后邻
+# 字母）但属于社区通行的称呼，显式登记后走精确匹配分支
+_KNOWN_ASCII_ALIASES = {
+    "ovh": "OVHcloud",
+}
+
+
+def _is_ascii_word(q: str) -> bool:
+    """查询是否为纯 ASCII 字母数字（决定是否施加词边界守卫）。"""
+    return bool(q) and all(ch in _ASCII_WORD for ch in q)
+
+
+def _ascii_boundary_hit(q: str, name_l: str) -> bool:
+    """q 在 name_l 中以 ASCII 词边界出现（前后邻字符都不是 [a-z0-9]）。
+
+    首尾位置视为天然边界；中文等非词字符同样构成边界（「QQ音乐」中
+    「qq」后邻「音」非 ASCII 词字符 → 命中）。"""
+    start = name_l.find(q)
+    while start != -1:
+        before = name_l[start - 1] if start > 0 else " "
+        after = name_l[start + len(q)] if start + len(q) < len(name_l) else " "
+        if before not in _ASCII_WORD and after not in _ASCII_WORD:
+            return True
+        start = name_l.find(q, start + 1)
+    return False
+
+
 def website_for_name(db, name: str) -> str | None:
     """按服务名（精确/包含）匹配官方网站，用于创建订阅时自动补全。只查启用项。"""
     if not name:
@@ -419,6 +450,21 @@ def website_for_name(db, name: str) -> str | None:
     )
     if row:
         return row.website or f"https://{row.domain}"
+    # 知名简称（OVH → OVHcloud）：原名精确未命中且简称不是任何内置服务名
+    # 的词边界子串（OVHcloud 的 ovh 后邻字母），经别名解析走**精确**匹配；
+    # 管理员自建同名「ovh」服务时上面原名精确已优先返回，不被别名劫持。
+    # 别名精确仍未命中时不改写 q——包含扫描保持原查询（OVHcloud 被停用时
+    # 不补错官网，自建「OVH X」类服务仍可按词边界命中）
+    if q in _KNOWN_ASCII_ALIASES:
+        q = _KNOWN_ASCII_ALIASES[q].lower()
+        row = db.scalar(
+            select(IconLibraryService)
+            .where(IconLibraryService.is_active.is_(True))
+            .where(func.lower(IconLibraryService.name) == q)
+        )
+        if row:
+            return row.website or f"https://{row.domain}"
+        q = name.strip().lower()  # 还原原始查询做包含扫描
     rows = db.scalars(
         select(IconLibraryService)
         .where(IconLibraryService.is_active.is_(True))
@@ -426,7 +472,19 @@ def website_for_name(db, name: str) -> str | None:
     ).all()
     for r in rows:
         name_l = (r.name or "").lower()
-        if q and (q in name_l or name_l in q):
+        if not q:
+            continue
+        if name_l in q:
+            # 反向包含（用户输入更长，如「Netflix4K」→「netflix」）保留原语义
+            return r.website or f"https://{r.domain}"
+        if q in name_l:
+            # 正向包含（用户输入是库名子串）：纯 ASCII 查询要求 ASCII 词边界
+            # 命中——「vpn」不得因子串误关联「nordvpn」（用户手输 VPN 不该被
+            # 自动补全成特定厂商官网）。边界用显式 ASCII 词字符判定而非 \b：
+            # Python 的 \b 视中文为词字符，「qq」在「QQ音乐」中会失配（L2'）。
+            # 非 ASCII 查询（「移动」→「中国移动」）保持包含语义。
+            if _is_ascii_word(q) and not _ascii_boundary_hit(q, name_l):
+                continue
             return r.website or f"https://{r.domain}"
     return None
 
@@ -462,4 +520,3 @@ def service_for_slug(db, slug: str, include_inactive: bool = True) -> dict | Non
 def domain_for_slug(db, slug: str) -> str | None:
     service = service_for_slug(db, slug)
     return service["domain"] if service else None
-
