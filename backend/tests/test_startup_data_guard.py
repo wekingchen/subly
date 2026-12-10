@@ -334,7 +334,7 @@ from pathlib import Path
 with open(os.devnull, "r") as probe:
     default_encoding = probe.encoding
 if not default_encoding or codecs.lookup(default_encoding).name != "ascii":
-    print("PRECONDITION_NOT_MET", default_encoding)  # 输出里只有 ASCII
+    print("PRECONDITION_NOT_MET", default_encoding)
     sys.exit(3)
 
 spec = importlib.util.spec_from_file_location("guard_under_test", sys.argv[1])
@@ -342,7 +342,7 @@ module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 try:
     text = module._read_log(Path(sys.argv[2]))
-except BaseException as error:  # 把异常类型报回去；默认编码是 ASCII 时不要往 stdout 打非 ASCII 字符
+except BaseException as error:
     print("RAISED", type(error).__name__)
     sys.exit(2)
 print("OK", " ".join(format(ord(char), "04x") for char in text))
@@ -359,6 +359,8 @@ def test_read_log_does_not_depend_on_the_default_encoding_in_a_real_ascii_interp
     """
     log_path = tmp_path / "uvicorn.log"
     log_path.write_bytes("拒启".encode("utf-8") + b"\xff")  # 同一份载荷：两个汉字 + 1 个非法字节
+    # Linux 的 ASCII 子解释器会在执行前解码 -c 参数，连注释都不能含非 ASCII 字符。
+    assert _ISOLATED_READER.isascii(), "传给 ASCII 子解释器的 -c 脚本必须是纯 ASCII"
     result = subprocess.run(
         [sys.executable, "-B", "-c", _ISOLATED_READER, str(Path(__file__).resolve()), str(log_path)],
         env={"PYTHONPATH": str(BACKEND), "LC_ALL": "C", "PYTHONUTF8": "0"},
