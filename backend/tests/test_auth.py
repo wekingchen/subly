@@ -1,3 +1,4 @@
+import logging
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -430,3 +431,91 @@ def test_seed_existing_renamed_admin_ignores_old_environment_password(auth_env, 
     db.refresh(existing)
 
     assert existing.password_hash == original_hash
+
+
+def _login_failed_records(caplog):
+    """login_failed 的 LogRecord（不是消息字符串）——级别也是被验证的一部分。"""
+    return [r for r in caplog.records if "event=login_failed" in r.getMessage()]
+
+
+def test_login_failure_log_distinguishes_wrong_password_from_unknown_user(auth_env, caplog):
+    """登录 401 时记一条 login_failed，区分「用户名存在但密码不匹配」与「当前库
+    没有这个用户名」。
+
+    排查宿主机重启后「密码明明没错却登录失败」时，这两种情况指向不同的原因：
+    前者可能是读到了新建的空库（管理员密码被重置成环境变量里的值），后者是
+    用户名确实不在当前库里。对使用者真正重要的是日志里凭据不能落盘。"""
+    client, db = auth_env
+    add_user(db, username="alice", password="correct-password")
+
+    # 捕获级别压到 DEBUG：凭据泄露不只可能出现在 WARNING 日志里
+    with caplog.at_level(logging.DEBUG, logger="app.routers.auth"):
+        wrong_password = client.post(
+            "/api/auth/login",
+            data={"username": "alice", "password": "wrong-password-xyz"},
+        )
+        unknown_user = client.post(
+            "/api/auth/login",
+            data={"username": "nobody-here", "password": "wrong-password-xyz"},
+        )
+
+    assert wrong_password.status_code == 401
+    assert unknown_user.status_code == 401
+    records = _login_failed_records(caplog)
+    assert len(records) == 2, f"每次 401 恰好一条 login_failed；实际：{[r.getMessage() for r in records]}"
+
+    wrong_record, unknown_record = (r.getMessage() for r in records)
+    assert "user_found=True" in wrong_record and "phase=bcrypt_ran" in wrong_record, wrong_record
+    assert "user_found=False" in unknown_record and "phase=no_user_lookup_only" in unknown_record, unknown_record
+
+    # 级别也是约定的一部分（文档写的是 WARNING）：降到 INFO 后，这条诊断会混进
+    # 每个请求的访问日志里不再显眼，把 LOG_LEVEL 调到 WARNING 的部署则彻底看不到它。
+    assert [r.levelno for r in records] == [logging.WARNING, logging.WARNING], [r.levelname for r in records]
+
+    # request_id 与响应头一致，才能和同一请求的 request_done 日志配对
+    assert f"request_id={wrong_password.headers['X-Request-ID']}" in wrong_record
+    assert f"request_id={unknown_user.headers['X-Request-ID']}" in unknown_record
+
+    # 凭据与用户名都不能出现在日志里。检查范围是登录失败期间这个 logger 的
+    # 全部日志而不只是 login_failed 那几条——否则在失败分支里另起一条带凭据
+    # 的日志不会被发现。
+    secrets = ("alice", "nobody-here", "wrong-password-xyz", "correct-password")
+    leaked = [r.getMessage() for r in caplog.records if any(s in r.getMessage() for s in secrets)]
+    assert leaked == [], f"登录失败路径的日志泄露了用户名或密码：{leaked}"
+
+
+@pytest.mark.parametrize("field", ["email_verified", "is_approved", "is_active"])
+def test_login_blocked_by_account_state_is_not_logged_as_login_failed(auth_env, caplog, field):
+    """账号未验证 / 未审核 / 已禁用时，正确密码得到的是 403，不属于
+    「用户名或密码错误」——不能记 login_failed，否则会把账号状态问题误导成
+    密码或数据目录问题。"""
+    client, db = auth_env
+    user = add_user(db)
+    setattr(user, field, False)
+    db.commit()
+
+    # DEBUG 捕获：万一这些分支被加上 INFO 级别的 login_failed，也要能发现
+    with caplog.at_level(logging.DEBUG, logger="app.routers.auth"):
+        resp = client.post(
+            "/api/auth/login",
+            data={"username": "alice", "password": "correct-password"},
+        )
+
+    assert resp.status_code == 403
+    assert _login_failed_records(caplog) == []
+
+
+def test_login_rate_limited_is_not_logged_as_login_failed(auth_env, caplog, monkeypatch):
+    """限流 429 在查用户之前就返回，同样不记 login_failed。"""
+    client, db = auth_env
+    add_user(db)
+    monkeypatch.setattr(auth, "login_limiter", SlidingWindowLimiter(limit=2, window_seconds=60))
+
+    with caplog.at_level(logging.DEBUG, logger="app.routers.auth"):
+        for _ in range(2):
+            client.post("/api/auth/login", data={"username": "alice", "password": "wrong"})
+        blocked = client.post("/api/auth/login", data={"username": "alice", "password": "wrong"})
+
+    assert blocked.status_code == 429
+    # 两次真实的 401 各一条；被限流的那次没有查库，不应多出一条
+    assert len(_login_failed_records(caplog)) == 2

@@ -284,6 +284,19 @@ def login(
 
     user = db.scalar(select(User).where(User.username == form.username))
     if not user or not verify_password(form.password, user.password_hash):
+        # 诊断日志（宿主机重启竞态排查）：只记「当前库是否查到该用户名」，
+        # 不记用户名/凭据。user_found=True 表示查到了用户但密码不匹配
+        # ——可能是密码记错，也可能是数据目录未挂载时读到了新建的空库（此时
+        # 管理员密码是环境变量 ADMIN_PASSWORD 而非用户改过的密码）；
+        # user_found=False 表示当前库未查到该用户名。两者都需结合容器启动日志
+        # 综合判断，单凭此日志不能断定原因。
+        # request_id 由中间件生成（request.state），与 request_done 日志可配对
+        logger.warning(
+            "event=login_failed request_id=%s user_found=%s phase=%s",
+            getattr(request.state, "request_id", "-"),
+            user is not None,
+            "bcrypt_ran" if user is not None else "no_user_lookup_only",
+        )
         raise HTTPException(401, "用户名或密码错误")
     login_limiter.clear(key)
     ensure_user_access_allowed(user)

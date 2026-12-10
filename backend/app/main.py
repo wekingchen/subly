@@ -50,13 +50,62 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logging.getLogger("uvicorn.access").disabled = True
 logger = logging.getLogger(__name__)
 
+_DATA_INITIALIZED_TRUTHY = ("true", "1", "yes", "on")
+_DATA_INITIALIZED_FALSY = ("", "false", "0", "no", "off")
+
+
+def _data_declared_initialized() -> bool:
+    """解析 DATA_INITIALIZED，忽略大小写与首尾空白，拒绝无效值。"""
+    value = settings.data_initialized.strip().lower()
+    if value in _DATA_INITIALIZED_TRUTHY:
+        return True
+    if value in _DATA_INITIALIZED_FALSY:
+        return False
+    raise RuntimeError("DATA_INITIALIZED 的值无效：请留空，或填写 true/1/yes/on（开启）、false/0/no/off（关闭）。")
+
+
+def _refuse_stale_data_dir() -> None:
+    """已声明「已有数据」的实例在找不到数据库文件时拒绝启动（建库之前）。
+
+    宿主机重启时数据目录可能尚未挂载就绪，容器读到的是空目录：此时若照常
+    初始化，会在空目录里建库并按环境变量重建管理员，用户在界面改过的密码
+    随即登录失败。DATA_INITIALIZED 由用户在部署配置里声明「本实例已有数据」，
+    不设则保持全新部署的零配置行为。判定依据是路径上有没有一个文件，而不是
+    文件内容——所以它认不出「文件在但不是原库」。要检查的文件取自方言交给
+    sqlite3.connect 的文件名（database.sqlite_file_path），查询参数被剥离、
+    符号链接与 ".." 按 realpath 解析。
+
+    这一步只是预检，作用是给出清晰的中文诊断；它只约束「检查那一刻」。真正的
+    保证在 lifespan 随后的 init_engine(require_existing=True)：连接只打开已存在
+    的库，不新建。
+    """
+    if not _data_declared_initialized():
+        return
+    db_file = database.sqlite_file_path()
+    # isfile 而不是 exists：路径上是一个目录时（误建、或把目录挂到了文件
+    # 路径上）SQLite 同样打不开，应当在这里就明确拒绝，而不是留到后面报
+    # 一个含义模糊的 SQLite 错误。指向文件的符号链接仍然算数。
+    if db_file is None or os.path.isfile(db_file):
+        return
+    raise RuntimeError(
+        "DATA_INITIALIZED 已设置但找不到数据库文件："
+        f"path={db_file}。这可能表示数据目录尚未挂载就绪（例如宿主机"
+        "重启后存储晚于容器启动），为避免在空目录里新建数据库、按环境变量"
+        "创建管理员，Subly 拒绝启动。Subly 以单个 worker、关闭自动重载的方式"
+        "运行且容器带自动重启策略时，进程会退出并由重启策略重试；若持续失败，"
+        "请检查数据卷挂载与 DB_PATH 配置。"
+    )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # 安全配置必须先于建库和调度器启动失败，避免危险默认值进入运行态。
     validate_startup_security()
-    # 内置 SQLite，零配置：直接建库 / 建表 / 跑迁移 / 写预置数据 / 启动定时任务
-    database.init_engine()
+    _refuse_stale_data_dir()
+    # 内置 SQLite，零配置：直接建库 / 建表 / 跑迁移 / 写预置数据 / 启动定时任务。
+    # 已声明「已有数据」时连接只打开已存在的库：预检通过后文件若恰好不在，
+    # 默认的打开方式会在原路径新建空库，这里把「不创建」交给 SQLite 执行。
+    database.init_engine(require_existing=_data_declared_initialized())
     database.Base.metadata.create_all(bind=database.engine)
     migrate.run_migrations(database.engine)
     db = database.SessionLocal()
@@ -65,7 +114,9 @@ async def lifespan(app: FastAPI):
     finally:
         db.close()
     scheduler.start_scheduler()
-    logger.info("event=startup db_url=%s", database.build_url())
+    # 打印引擎实际使用的 URL（设了 DATA_INITIALIZED 时可见 mode=rw），不再为打
+    # 日志去调用 build_url()——它有建目录的副作用，且此刻已无必要。
+    logger.info("event=startup db_url=%s", database.engine.url)
     yield
     scheduler.shutdown_scheduler()
 

@@ -10,6 +10,11 @@ class Settings(BaseSettings):
     # 基础
     # SQLite 数据库文件路径（容器内默认放在持久化的 /app/data 卷里，无需任何配置）
     db_path: str = "data/subly.db"
+    # 用户声明「本实例已有数据」（见 main._refuse_stale_data_dir）：为真值时启动若找不到
+    # 数据库文件就拒绝启动，且连接只打开已存在的库、绝不新建，避免在未就绪的空数据
+    # 目录里建库。留空表示全新部署。
+    # 按 str 读取：空值即未设置；启动时校验非空值，拼写错误不视为关闭。
+    data_initialized: str = ""
     jwt_secret: str = "change-me"
     access_token_expire_minutes: int = 60
     refresh_token_expire_days: int = 14

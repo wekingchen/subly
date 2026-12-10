@@ -40,6 +40,14 @@ services:
       # ICON_FETCH_MAX_BYTES: "262144"   # 单个图标最大下载字节数
       # ICON_FETCH_CONCURRENCY: "6"      # 冷缓存时 favicon 下载并发数
       # ICON_FETCH_SVG_ENABLED: "true"   # 是否接受并消毒缓存远端 SVG favicon
+      # 用宿主机路径挂载数据目录（bind mount）时，首次登录成功后取消注释：
+      # 启动时找不到数据库文件会拒绝启动，不在空目录里建库，之后也只打开已存在的数据库
+      # 开启后 DB_PATH 必须是普通文件路径：留空、或 SQLite URI（file: 开头并带 uri=true）的写法会拒绝启动
+      # （显式写 :memory: 会照常启动，但数据只在内存里，本变量对它不起作用）
+      # 拒绝启动后自动重试的条件：容器带自动重启策略，且 Subly 实际以单个 worker、关闭自动重载的方式运行
+      # （按实际运行方式判断：WEB_CONCURRENCY、UVICORN_WORKERS、UVICORN_RELOAD 这类环境变量同样有影响）
+      # 不识别的非空值会在建库前报错，不会被当成关闭
+      # DATA_INITIALIZED: "true"
     volumes:
       - subly_data:/app/data          # 持久化：SQLite 数据库文件 + 上传图标 + 内置图标库缓存
     ports:
